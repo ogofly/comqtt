@@ -1,3 +1,42 @@
 apiVersion: v1
-entries: {}
-generated: "1970-01-01T00:00:00Z"
+entries:
+  comqtt:
+  - annotations:
+      artifacthub.io/changes: |
+        - kind: added
+          description: extraEnv for passing COMQTT_* env overrides (comqtt >= 2.6.6) to the broker container.
+        - kind: added
+          description: OCI chart publishing to GHCR (oci://ghcr.io/wind-c/charts/comqtt).
+        - kind: added
+          description: Gateway API support, HTTPRoute (REST API + /metrics) and TCPRoute (MQTT).
+        - kind: deprecated
+          description: ingress.* (use gateway.* instead).
+      artifacthub.io/license: MIT
+    apiVersion: v2
+    appVersion: 2.6.6
+    created: "2026-11-29T05:46:23.655224078Z"
+    description: 'comqtt — a lightweight, high-performance MQTT broker (v3.0/v3.1.1/v5.0)
+      supporting standalone and clustered (Raft + Gossip) deployments. '
+    digest: 47b585160fcdb78787b7f2da0e4f61035b105189f171f1845a9f2033f616fc7d
+    home: https://github.com/wind-c/comqtt
+    icon: https://raw.githubusercontent.com/wind-c/comqtt/main/README.md
+    keywords:
+    - mqtt
+    - broker
+    - iot
+    - messaging
+    - pub-sub
+    - cluster
+    - raft
+    kubeVersion: '>=1.23.0-0'
+    maintainers:
+    - name: comqtt community
+      url: https://github.com/wind-c/comqtt
+    name: comqtt
+    sources:
+    - https://github.com/wind-c/comqtt
+    type: application
+    urls:
+    - https://github.com/ogofly/comqtt/releases/download/comqtt-0.5.0/comqtt-0.5.0.tgz
+    version: 0.5.0
+generated: "2026-11-29T05:46:23.655233041Z"
