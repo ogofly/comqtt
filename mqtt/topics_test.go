@@ -648,6 +648,7 @@ func TestMessagesPattern(t *testing.T) {
 	pks := []packets.Packet{
 		{TopicName: "$SYS/uptime", Payload: payload, FixedHeader: fh},
 		{TopicName: "$SYS/info", Payload: payload, FixedHeader: fh},
+		{TopicName: "a/b/c", Payload: payload, FixedHeader: fh},
 		{TopicName: "a/b/c/d", Payload: payload, FixedHeader: fh},
 		{TopicName: "a/b/c/e", Payload: payload, FixedHeader: fh},
 		{TopicName: "a/b/d/f", Payload: payload, FixedHeader: fh},
@@ -665,6 +666,8 @@ func TestMessagesPattern(t *testing.T) {
 		{"$SYS/#", 2},
 		{"#", len(pks) - 2},
 		{"a/b/c/+", 2},
+		{"a/b/c/#", 3},
+		{"a/+/c/#", 3},
 		{"a/+/c/+", 2},
 		{"+/+/+/d", 1},
 		{"q/w/e/#", 1},
@@ -672,7 +675,6 @@ func TestMessagesPattern(t *testing.T) {
 		{"q/#", 2},
 		{"asdf", 1},
 		{"", 0},
-		{"#", 6},
 	}
 
 	index := NewTopicsIndex()
