@@ -879,3 +879,75 @@ func TestClientConnectedAtRoundTrip(t *testing.T) {
 
 	require.True(t, expected.Equal(cl.ConnectedAt))
 }
+
+type blockingWriteConn struct {
+	net.Conn
+	writing chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *blockingWriteConn) Write(p []byte) (int, error) {
+	c.once.Do(func() { close(c.writing) })
+	<-c.release
+	return len(p), nil
+}
+
+func TestClientWritePacketDoesNotBlockNextPacketIDOrRLock(t *testing.T) {
+	cl, r, _ := newTestClient()
+	defer cl.Stop(errClientStop)
+	_ = r.Close()
+
+	bc := &blockingWriteConn{
+		Conn:    cl.Net.Conn,
+		writing: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	cl.Net.Conn = bc
+	cl.Properties.ProtocolVersion = 4
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- cl.WritePacket(packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+			TopicName:   "test/slow",
+			Payload:     []byte("payload"),
+			PacketID:    1,
+		})
+	}()
+
+	select {
+	case <-bc.writing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WritePacket did not reach conn.Write")
+	}
+
+	nextDone := make(chan error, 1)
+	go func() {
+		_, err := cl.NextPacketID()
+		nextDone <- err
+	}()
+	select {
+	case err := <-nextDone:
+		require.NoError(t, err)
+	case <-time.After(500 * time.Millisecond):
+		close(bc.release)
+		t.Fatal("NextPacketID blocked while WritePacket was stalled on net.Conn")
+	}
+
+	rlockDone := make(chan struct{})
+	go func() {
+		cl.RLock()
+		cl.RUnlock()
+		close(rlockDone)
+	}()
+	select {
+	case <-rlockDone:
+	case <-time.After(500 * time.Millisecond):
+		close(bc.release)
+		t.Fatal("cl.RLock blocked while WritePacket was stalled on net.Conn")
+	}
+
+	close(bc.release)
+	require.NoError(t, <-writeDone)
+}
