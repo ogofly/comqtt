@@ -7,6 +7,8 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"hash/fnv"
+	"sync"
 
 	"github.com/wind-c/comqtt/v2/mqtt/packets"
 	"github.com/wind-c/comqtt/v2/mqtt/system"
@@ -191,4 +193,63 @@ func (d *SystemInfo) UnmarshalBinary(data []byte) error {
 		return nil
 	}
 	return json.Unmarshal(data, d)
+}
+
+type retainedGuardShard struct {
+	mu       sync.Mutex
+	versions map[string]uint64
+}
+
+// RetainedGuard serializes per-topic retained storage mutations (writes and
+// expiry deletions) across sharded locks and rejects stale operations whose
+// generation is older than the last applied generation for that topic.
+type RetainedGuard struct {
+	shards [64]retainedGuardShard
+}
+
+func (g *RetainedGuard) shard(topic string) *retainedGuardShard {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(topic))
+	return &g.shards[h.Sum32()%uint32(len(g.shards))]
+}
+
+// Run executes fn while holding the topic's shard lock. When version > 0, fn
+// is skipped if a newer version has already been applied for topic.
+func (g *RetainedGuard) Run(topic string, version uint64, fn func()) {
+	s := g.shard(topic)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if version > 0 {
+		if s.versions == nil {
+			s.versions = make(map[string]uint64)
+		}
+		if cur := s.versions[topic]; version < cur {
+			return
+		}
+		s.versions[topic] = version
+	}
+	fn()
+}
+
+// Prune reclaims the version watermark for topic when all in-flight retained
+// persistence operations up through maxVersion have settled. If a newer
+// operation (> maxVersion) has already recorded its version, it is kept intact.
+func (g *RetainedGuard) Prune(topic string, maxVersion uint64) {
+	s := g.shard(topic)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.versions != nil && s.versions[topic] <= maxVersion {
+		delete(s.versions, topic)
+	}
+}
+
+// Len returns the number of topic watermarks currently retained across shards.
+func (g *RetainedGuard) Len() int {
+	total := 0
+	for i := range g.shards {
+		g.shards[i].mu.Lock()
+		total += len(g.shards[i].versions)
+		g.shards[i].mu.Unlock()
+	}
+	return total
 }

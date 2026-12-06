@@ -360,7 +360,7 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 func (cl *Client) ClearInflights(now, maximumExpiry int64) []uint16 {
 	deleted := []uint16{}
 	for _, tk := range cl.State.Inflight.GetAll(false) {
-		if (tk.Expiry > 0 && tk.Expiry < now) || tk.Created+maximumExpiry < now {
+		if (tk.Expiry > 0 && tk.Expiry <= now) || tk.Created+maximumExpiry < now {
 			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
@@ -573,20 +573,35 @@ func (cl *Client) ReadPacket(fh *packets.FixedHeader) (pk packets.Packet, err er
 
 // WritePacket encodes and writes a packet to the client.
 func (cl *Client) WritePacket(pk packets.Packet) error {
+	_, _, err := cl.writePacket(pk)
+	return err
+}
+
+func (cl *Client) writePacket(pk packets.Packet) (written bool, dropped bool, err error) {
 	if cl.Closed() {
-		return ErrConnectionClosed
+		return false, false, ErrConnectionClosed
 	}
 
 	if cl.Net.Conn == nil {
-		return nil
+		return false, false, nil
 	}
 
 	if pk.Expiry > 0 {
 		remaining := pk.Expiry - time.Now().Unix()
-		if remaining > 0 {
-			pk.Properties.MessageExpiryInterval = uint32(remaining) // [MQTT-3.3.2-6]
-		} else {
+		if remaining <= 0 {
+			if pk.FixedHeader.Type == packets.Publish && pk.Properties.MessageExpiryInterval > 0 {
+				if pk.FixedHeader.Qos > 0 && cl.State.Inflight.Delete(pk.PacketID) {
+					atomic.AddInt64(&cl.ops.info.Inflight, -1)
+					if !pk.Mods.Immediate {
+						cl.State.Inflight.IncreaseSendQuota()
+					}
+					cl.ops.hooks.OnQosDropped(cl, pk)
+				}
+				return false, true, nil
+			}
 			pk.Properties.MessageExpiryInterval = 0
+		} else {
+			pk.Properties.MessageExpiryInterval = uint32(remaining) // [MQTT-3.3.2-6]
 		}
 	}
 
@@ -603,9 +618,27 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 		pk.Mods.AllowResponseInfo = true // [MQTT-3.1.2-28] we need to know which properties we can encode
 	}
 
+	// Assign outbound topic alias only after expiry checks pass. Keep full
+	// TopicName on the wire until a packet teaching the mapping actually writes
+	// to cl.Net.Conn, so dropped/expired packets never strand subsequent
+	// publishes with an unmapped alias-only header.
+	var confirmAliasTopic string
+	if pk.FixedHeader.Type == packets.Publish && pk.ProtocolVersion == 5 &&
+		cl.Properties.Props.TopicAliasMaximum > 0 && pk.TopicName != "" {
+		alias, established := cl.State.TopicAliases.Outbound.Assign(pk.TopicName)
+		if alias > 0 {
+			pk.Properties.TopicAlias = alias
+			pk.Properties.TopicAliasFlag = true
+			if established {
+				pk.TopicName = ""
+			} else {
+				confirmAliasTopic = pk.TopicName
+			}
+		}
+	}
+
 	pk = cl.ops.hooks.OnPacketEncode(cl, pk)
 
-	var err error
 	buf := new(bytes.Buffer)
 	switch pk.FixedHeader.Type {
 	case packets.Connect:
@@ -642,21 +675,25 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 		err = fmt.Errorf("%w: %v", packets.ErrNoValidPacketAvailable, pk.FixedHeader.Type)
 	}
 	if err != nil {
-		return err
+		return false, false, err
 	}
 
 	if pk.Mods.MaxSize > 0 && uint32(buf.Len()) > pk.Mods.MaxSize {
-		return packets.ErrPacketTooLarge // [MQTT-3.1.2-24] [MQTT-3.1.2-25]
+		return false, false, packets.ErrPacketTooLarge // [MQTT-3.1.2-24] [MQTT-3.1.2-25]
 	}
 
 	nb := net.Buffers{buf.Bytes()}
 	n, err := func() (int64, error) {
 		cl.writeMu.Lock()
 		defer cl.writeMu.Unlock()
-		return nb.WriteTo(cl.Net.Conn)
+		nWritten, wErr := nb.WriteTo(cl.Net.Conn)
+		if wErr == nil && confirmAliasTopic != "" {
+			cl.State.TopicAliases.Outbound.Confirm(confirmAliasTopic)
+		}
+		return nWritten, wErr
 	}()
 	if err != nil {
-		return err
+		return false, false, err
 	}
 
 	atomic.AddInt64(&cl.ops.info.BytesSent, n)
@@ -668,5 +705,5 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 
 	cl.ops.hooks.OnPacketSent(cl, pk, buf.Bytes())
 
-	return err
+	return true, false, nil
 }

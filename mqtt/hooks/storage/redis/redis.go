@@ -58,9 +58,10 @@ type Options struct {
 // Hook is a persistent storage hook based using Redis as a backend.
 type Hook struct {
 	mqtt.HookBase
-	config *Options        // options for connecting to the Redis instance.
-	db     *redis.Client   // the Redis instance
-	ctx    context.Context // a context for the connection
+	config        *Options              // options for connecting to the Redis instance.
+	db            *redis.Client         // the Redis instance
+	ctx           context.Context       // a context for the connection
+	retainedGuard storage.RetainedGuard // per-topic serialization and version guard for retained persistence.
 }
 
 // ID returns the id of the hook.
@@ -255,45 +256,54 @@ func (h *Hook) OnUnsubscribed(cl *mqtt.Client, pk packets.Packet, reasonCodes []
 
 // OnRetainMessage adds a retained message for a topic to the store.
 func (h *Hook) OnRetainMessage(cl *mqtt.Client, pk packets.Packet, r int64) {
+	h.OnRetainMessageVersioned(cl, pk, r, 0)
+}
+
+// OnRetainMessageVersioned persists or deletes a retained message guarded by a
+// monotonic per-topic generation so older operations cannot overwrite newer ones.
+func (h *Hook) OnRetainMessageVersioned(cl *mqtt.Client, pk packets.Packet, r int64, version uint64) {
 	if h.db == nil {
 		h.Log.Error("", "error", storage.ErrDBFileNotOpen)
 		return
 	}
 
-	if r == -1 {
-		err := h.db.HDel(h.ctx, h.hKey(storage.RetainedKey), retainedKey(pk.TopicName)).Err()
-		if err != nil {
-			h.Log.Error("failed to delete retained message data", "error", err, "id", retainedKey(pk.TopicName))
+	h.retainedGuard.Run(pk.TopicName, version, func() {
+		if r == -1 {
+			err := h.db.HDel(h.ctx, h.hKey(storage.RetainedKey), retainedKey(pk.TopicName)).Err()
+			if err != nil {
+				h.Log.Error("failed to delete retained message data", "error", err, "id", retainedKey(pk.TopicName))
+			}
+
+			return
 		}
 
-		return
-	}
+		props := pk.Properties.Copy(false)
+		in := &storage.Message{
+			ID:          retainedKey(pk.TopicName),
+			T:           storage.RetainedKey,
+			FixedHeader: pk.FixedHeader,
+			TopicName:   pk.TopicName,
+			Payload:     pk.Payload,
+			Created:     pk.Created,
+			Origin:      pk.Origin,
+			Properties: storage.MessageProperties{
+				PayloadFormat:          props.PayloadFormat,
+				PayloadFormatFlag:      props.PayloadFormatFlag,
+				MessageExpiryInterval:  props.MessageExpiryInterval,
+				ContentType:            props.ContentType,
+				ResponseTopic:          props.ResponseTopic,
+				CorrelationData:        props.CorrelationData,
+				SubscriptionIdentifier: props.SubscriptionIdentifier,
+				TopicAlias:             props.TopicAlias,
+				User:                   props.User,
+			},
+		}
 
-	props := pk.Properties.Copy(false)
-	in := &storage.Message{
-		ID:          retainedKey(pk.TopicName),
-		T:           storage.RetainedKey,
-		FixedHeader: pk.FixedHeader,
-		TopicName:   pk.TopicName,
-		Payload:     pk.Payload,
-		Created:     pk.Created,
-		Origin:      pk.Origin,
-		Properties: storage.MessageProperties{
-			PayloadFormat:          props.PayloadFormat,
-			MessageExpiryInterval:  props.MessageExpiryInterval,
-			ContentType:            props.ContentType,
-			ResponseTopic:          props.ResponseTopic,
-			CorrelationData:        props.CorrelationData,
-			SubscriptionIdentifier: props.SubscriptionIdentifier,
-			TopicAlias:             props.TopicAlias,
-			User:                   props.User,
-		},
-	}
-
-	err := h.db.HSet(h.ctx, h.hKey(storage.RetainedKey), retainedKey(pk.TopicName), in).Err()
-	if err != nil {
-		h.Log.Error("failed to hset retained message data", "error", err, "data", in)
-	}
+		err := h.db.HSet(h.ctx, h.hKey(storage.RetainedKey), retainedKey(pk.TopicName), in).Err()
+		if err != nil {
+			h.Log.Error("failed to hset retained message data", "error", err, "data", in)
+		}
+	})
 }
 
 // OnQosPublish adds or updates an inflight message in the store.
@@ -363,7 +373,7 @@ func (h *Hook) OnSysInfoTick(sys *system.Info) {
 	in := &storage.SystemInfo{
 		ID:   sysInfoKey(),
 		T:    storage.SysInfoKey,
-		Info: *sys,
+		Info: *sys.Clone(),
 	}
 
 	err := h.db.HSet(h.ctx, h.hKey(storage.SysInfoKey), sysInfoKey(), in).Err()
@@ -374,15 +384,34 @@ func (h *Hook) OnSysInfoTick(sys *system.Info) {
 
 // OnRetainedExpired deletes expired retained messages from the store.
 func (h *Hook) OnRetainedExpired(filter string) {
+	h.OnRetainedExpiredVersioned(filter, 0)
+}
+
+// OnRetainedExpiredVersioned deletes an expired retained message only if no
+// newer generation for filter has already been persisted.
+func (h *Hook) OnRetainedExpiredVersioned(filter string, version uint64) {
 	if h.db == nil {
 		h.Log.Error("", "error", storage.ErrDBFileNotOpen)
 		return
 	}
 
-	err := h.db.HDel(h.ctx, h.hKey(storage.RetainedKey), retainedKey(filter)).Err()
-	if err != nil {
-		h.Log.Error("failed to delete expired retained message", "error", err, "id", retainedKey(filter))
-	}
+	h.retainedGuard.Run(filter, version, func() {
+		err := h.db.HDel(h.ctx, h.hKey(storage.RetainedKey), retainedKey(filter)).Err()
+		if err != nil {
+			h.Log.Error("failed to delete expired retained message", "error", err, "id", retainedKey(filter))
+		}
+	})
+}
+
+// OnRetainedSettled reclaims per-topic version tracking once all in-flight
+// retained operations for topic have settled.
+func (h *Hook) OnRetainedSettled(topic string, finalVersion uint64) {
+	h.retainedGuard.Prune(topic, finalVersion)
+}
+
+// RetainedGuardLen returns the number of active per-topic watermarks.
+func (h *Hook) RetainedGuardLen() int {
+	return h.retainedGuard.Len()
 }
 
 // OnClientExpired deleted expired clients from the store.

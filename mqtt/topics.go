@@ -65,7 +65,8 @@ func (a *InboundTopicAliases) Set(id uint16, topic string) string {
 
 // OutboundTopicAliases contains a map of topic aliases sent from the broker to the client.
 type OutboundTopicAliases struct {
-	internal map[string]uint16
+	internal    map[string]uint16
+	established map[string]bool
 	sync.RWMutex
 	cursor  uint32
 	maximum uint16
@@ -74,8 +75,9 @@ type OutboundTopicAliases struct {
 // NewOutboundTopicAliases returns a pointer to OutboundTopicAliases.
 func NewOutboundTopicAliases(topicAliasMaximum uint16) *OutboundTopicAliases {
 	return &OutboundTopicAliases{
-		maximum:  topicAliasMaximum,
-		internal: map[string]uint16{},
+		maximum:     topicAliasMaximum,
+		internal:    map[string]uint16{},
+		established: map[string]bool{},
 	}
 }
 
@@ -102,6 +104,49 @@ func (a *OutboundTopicAliases) Set(topic string) (uint16, bool) {
 	a.internal[topic] = uint16(i) + 1
 	atomic.StoreUint32(&a.cursor, i+1)
 	return uint16(i) + 1, false
+}
+
+// Assign allocates (or retrieves) an outbound alias for topic and reports
+// whether a packet teaching this topic->alias mapping has already been written
+// to the client connection. Until Confirm(topic) is called after a successful
+// wire write, callers MUST keep sending the full TopicName alongside the alias.
+func (a *OutboundTopicAliases) Assign(topic string) (uint16, bool) {
+	a.Lock()
+	defer a.Unlock()
+
+	if a.maximum == 0 || topic == "" {
+		return 0, false
+	}
+
+	if i, ok := a.internal[topic]; ok {
+		return i, a.established[topic]
+	}
+
+	i := atomic.LoadUint32(&a.cursor)
+	if i+1 > uint32(a.maximum) {
+		return 0, false
+	}
+
+	alias := uint16(i) + 1
+	a.internal[topic] = alias
+	atomic.StoreUint32(&a.cursor, i+1)
+	return alias, false
+}
+
+// Confirm marks topic's outbound alias mapping as established on the wire so
+// subsequent publishes may omit TopicName and send only the alias.
+func (a *OutboundTopicAliases) Confirm(topic string) {
+	if topic == "" {
+		return
+	}
+	a.Lock()
+	defer a.Unlock()
+	if _, ok := a.internal[topic]; ok {
+		if a.established == nil {
+			a.established = map[string]bool{}
+		}
+		a.established[topic] = true
+	}
 }
 
 // SharedSubscriptions contains a map of subscriptions to a shared filter,
@@ -357,10 +402,17 @@ func (s *Subscribers) MergeSharedSelected() {
 	}
 }
 
+type retainedGenEntry struct {
+	gen  uint64
+	refs int
+}
+
 // TopicsIndex is a prefix/trie tree containing topic subscribers and retained messages.
 type TopicsIndex struct {
-	Retained *packets.Packets
-	root     *particle // a leaf containing a message and more leaves.
+	Retained    *packets.Packets
+	root        *particle // a leaf containing a message and more leaves.
+	retainedSeq uint64
+	retainedGen map[string]retainedGenEntry
 }
 
 // NewTopicsIndex returns a pointer to a new instance of Index.
@@ -371,6 +423,7 @@ func NewTopicsIndex() *TopicsIndex {
 			particles:     newParticles(),
 			subscriptions: NewSubscriptions(),
 		},
+		retainedGen: map[string]retainedGenEntry{},
 	}
 }
 
@@ -464,10 +517,66 @@ func (x *TopicsIndex) Unsubscribe(filter, client string) (bool, int) {
 	return true, count
 }
 
+func (x *TopicsIndex) nextRetainedGenLocked(topic string, trackInflight bool) uint64 {
+	x.retainedSeq++
+	if x.retainedGen == nil {
+		x.retainedGen = map[string]retainedGenEntry{}
+	}
+	e := x.retainedGen[topic]
+	if trackInflight {
+		e.gen = x.retainedSeq
+		e.refs++
+		x.retainedGen[topic] = e
+	} else if e.refs > 0 {
+		// An in-flight persistence hook exists for this topic; advance its
+		// generation without adding a permanent entry for idle topics.
+		e.gen = x.retainedSeq
+		x.retainedGen[topic] = e
+	}
+	return x.retainedSeq
+}
+
+func (x *TopicsIndex) releaseRetainedGen(topic string) (settled bool, finalGen uint64) {
+	x.root.Lock()
+	defer x.root.Unlock()
+
+	e, ok := x.retainedGen[topic]
+	if !ok {
+		return false, 0
+	}
+	e.refs--
+	if e.refs <= 0 {
+		finalGen = e.gen
+		delete(x.retainedGen, topic)
+		return true, finalGen
+	}
+	x.retainedGen[topic] = e
+	return false, 0
+}
+
+func (x *TopicsIndex) retainedGeneration(topic string) uint64 {
+	x.root.Lock()
+	defer x.root.Unlock()
+	return x.retainedGen[topic].gen
+}
+
+// RetainedGenLen returns the number of topics currently holding in-flight
+// generation tracking entries (0 at quiescence).
+func (x *TopicsIndex) RetainedGenLen() int {
+	x.root.Lock()
+	defer x.root.Unlock()
+	return len(x.retainedGen)
+}
+
 // RetainMessage saves a message payload to the end of a topic address. Returns
 // 1 if a retained message was added, and -1 if the retained message was removed.
 // 0 is returned if sequential empty payloads are received.
 func (x *TopicsIndex) RetainMessage(pk packets.Packet) int64 {
+	r, _ := x.retainMessageWithGen(pk, false)
+	return r
+}
+
+func (x *TopicsIndex) retainMessageWithGen(pk packets.Packet, trackInflight bool) (int64, uint64) {
 	x.root.Lock()
 	defer x.root.Unlock()
 
@@ -477,7 +586,7 @@ func (x *TopicsIndex) RetainMessage(pk packets.Packet) int64 {
 	if len(pk.Payload) > 0 {
 		n.retainPath = pk.TopicName
 		x.Retained.Add(pk.TopicName, pk)
-		return 1
+		return 1, x.nextRetainedGenLocked(pk.TopicName, trackInflight)
 	}
 
 	var out int64
@@ -489,7 +598,7 @@ func (x *TopicsIndex) RetainMessage(pk packets.Packet) int64 {
 	x.Retained.Delete(pk.TopicName) // [MQTT-3.3.1-6] [MQTT-3.3.1-7]
 	x.trim(n)
 
-	return out
+	return out, x.nextRetainedGenLocked(pk.TopicName, trackInflight)
 }
 
 // DeleteRetainedIf atomically evaluates match against the current retained
@@ -497,12 +606,17 @@ func (x *TopicsIndex) RetainMessage(pk packets.Packet) int64 {
 // It removes the entry from both Retained and the topic trie only if match
 // returns true, and reports whether an entry was actually deleted.
 func (x *TopicsIndex) DeleteRetainedIf(topic string, match func(packets.Packet) bool) bool {
+	deleted, _ := x.deleteRetainedIfWithGen(topic, match, false)
+	return deleted
+}
+
+func (x *TopicsIndex) deleteRetainedIfWithGen(topic string, match func(packets.Packet) bool, trackInflight bool) (bool, uint64) {
 	x.root.Lock()
 	defer x.root.Unlock()
 
 	cur, ok := x.Retained.Get(topic)
 	if !ok || !match(cur) {
-		return false
+		return false, 0
 	}
 
 	if n := x.seek(topic, 0); n != nil {
@@ -515,7 +629,7 @@ func (x *TopicsIndex) DeleteRetainedIf(topic string, match func(packets.Packet) 
 		x.Retained.Delete(topic)
 	}
 
-	return true
+	return true, x.nextRetainedGenLocked(topic, trackInflight)
 }
 
 // set creates a topic address in the index and returns the final particle.

@@ -145,6 +145,7 @@ type Mods struct {
 	MaxSize             uint32 // the maximum packet size specified by the client / server
 	DisallowProblemInfo bool   // if problem info is disallowed
 	AllowResponseInfo   bool   // if response info is disallowed
+	Immediate           bool   // queued pending send quota; preserves absolute Expiry
 }
 
 // ConnectParams contains packet values which are specifically related to connect packets.

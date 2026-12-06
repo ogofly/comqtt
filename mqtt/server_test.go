@@ -1473,8 +1473,25 @@ func TestServerProcessPacketAndNextImmediate(t *testing.T) {
 	buf, err := io.ReadAll(r)
 	require.NoError(t, err)
 	require.Equal(t, packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).RawBytes, buf)
-	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+	// Sent QoS 1 packet stays in Inflight (with unsent marker cleared) until PUBACK completes it.
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
 	require.Equal(t, int32(4), cl.State.Inflight.sendQuota)
+	stored, ok := cl.State.Inflight.Get(next.PacketID)
+	require.True(t, ok)
+	require.False(t, stored.Mods.Immediate)
+	require.GreaterOrEqual(t, stored.Expiry, int64(0))
+	_, hasImmediate := cl.State.Inflight.NextImmediate()
+	require.False(t, hasImmediate)
+
+	// Real PUBACK deletes the inflight record and restores sendQuota.
+	require.NoError(t, s.processPacket(cl, packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Puback},
+		PacketID:    next.PacketID,
+	}))
+	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int32(5), cl.State.Inflight.sendQuota)
+	_, ok = cl.State.Inflight.Get(next.PacketID)
+	require.False(t, ok)
 }
 
 func TestServerProcessPublishAckFailure(t *testing.T) {

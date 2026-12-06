@@ -84,7 +84,7 @@ func (i *Inflight) GetAll(immediate bool) []packets.Packet {
 func (i *Inflight) getAllNoLock(immediate bool) []packets.Packet {
 	m := []packets.Packet{}
 	for _, v := range i.internal {
-		if !immediate || (immediate && v.Expiry < 0) {
+		if !immediate || v.Mods.Immediate || v.Expiry < 0 {
 			m = append(m, v)
 		}
 	}
@@ -161,6 +161,20 @@ func (i *Inflight) DecreaseSendQuota() {
 		q := atomic.LoadInt32(&i.sendQuota)
 		if q <= 0 || atomic.CompareAndSwapInt32(&i.sendQuota, q, q-1) {
 			return
+		}
+	}
+}
+
+// TakeSendQuota atomically reduces the send quota by 1 when quota is available.
+// It returns true if a quota unit was acquired, or false if sendQuota was 0.
+func (i *Inflight) TakeSendQuota() bool {
+	for {
+		q := atomic.LoadInt32(&i.sendQuota)
+		if q <= 0 {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&i.sendQuota, q, q-1) {
+			return true
 		}
 	}
 }

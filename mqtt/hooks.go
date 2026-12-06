@@ -128,6 +128,15 @@ type HookOptions struct {
 	Capabilities *Capabilities
 }
 
+// VersionedRetainedHook is an optional interface implemented by persistent
+// storage hooks so retained writes and expiry deletions for the same topic are
+// serialized and guarded by a monotonic generation assigned under TopicsIndex.
+type VersionedRetainedHook interface {
+	OnRetainMessageVersioned(cl *Client, pk packets.Packet, r int64, version uint64)
+	OnRetainedExpiredVersioned(filter string, version uint64)
+	OnRetainedSettled(topic string, finalVersion uint64)
+}
+
 // Hooks is a slice of Hook interfaces to be called in sequence.
 type Hooks struct {
 	Log        *slog.Logger   // a logger for the hook (from the server)
@@ -447,9 +456,19 @@ func (h *Hooks) OnPublishDropped(cl *Client, pk packets.Packet) {
 
 // OnRetainMessage is called then a published message is retained.
 func (h *Hooks) OnRetainMessage(cl *Client, pk packets.Packet, r int64) {
+	h.OnRetainMessageVersioned(cl, pk, r, 0)
+}
+
+// OnRetainMessageVersioned dispatches OnRetainMessage, passing the monotonic
+// topic generation to hooks implementing VersionedRetainedHook.
+func (h *Hooks) OnRetainMessageVersioned(cl *Client, pk packets.Packet, r int64, version uint64) {
 	for _, hook := range h.GetAll() {
 		if hook.Provides(OnRetainMessage) {
-			hook.OnRetainMessage(cl, pk, r)
+			if vh, ok := hook.(VersionedRetainedHook); ok {
+				vh.OnRetainMessageVersioned(cl, pk, r, version)
+			} else {
+				hook.OnRetainMessage(cl, pk, r)
+			}
 		}
 	}
 }
@@ -548,9 +567,35 @@ func (h *Hooks) OnClientExpired(cl *Client) {
 
 // OnRetainedExpired is called when a retained message has expired and should be deleted.
 func (h *Hooks) OnRetainedExpired(filter string) {
+	h.OnRetainedExpiredVersioned(filter, 0, nil)
+}
+
+// OnRetainedExpiredVersioned dispatches OnRetainedExpired with the monotonic
+// delete generation. Versioned hooks serialize against concurrent writes via
+// their per-topic guard; non-versioned hooks are skipped if currentVersion
+// reports a newer generation already replaced the topic.
+func (h *Hooks) OnRetainedExpiredVersioned(filter string, version uint64, currentVersion func() uint64) {
 	for _, hook := range h.GetAll() {
 		if hook.Provides(OnRetainedExpired) {
-			hook.OnRetainedExpired(filter)
+			if vh, ok := hook.(VersionedRetainedHook); ok {
+				vh.OnRetainedExpiredVersioned(filter, version)
+			} else {
+				if version > 0 && currentVersion != nil && currentVersion() != version {
+					continue
+				}
+				hook.OnRetainedExpired(filter)
+			}
+		}
+	}
+}
+
+// OnRetainedSettled notifies versioned storage hooks that all in-flight
+// retained writes and expiry deletions for topic up through finalVersion have
+// completed so per-topic version state can be reclaimed without opening a race.
+func (h *Hooks) OnRetainedSettled(topic string, finalVersion uint64) {
+	for _, hook := range h.GetAll() {
+		if vh, ok := hook.(VersionedRetainedHook); ok {
+			vh.OnRetainedSettled(topic, finalVersion)
 		}
 	}
 }
