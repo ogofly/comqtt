@@ -1045,6 +1045,11 @@ func (s *Server) retainMessage(cl *Client, pk packets.Packet) {
 	}
 
 	out := pk.Copy(false)
+	if out.Expiry == 0 {
+		if expiry := s.retainedExpiry(out); expiry > 0 {
+			out.Expiry = expiry
+		}
+	}
 	r := s.Topics.RetainMessage(out)
 	s.hooks.OnRetainMessage(cl, pk, r)
 	atomic.StoreInt64(&s.Info.Retained, int64(s.Topics.Retained.Len()))
@@ -1323,7 +1328,16 @@ func (s *Server) convertMessageMapToSlice(messageMap map[string]packets.Packet) 
 }
 
 func (s *Server) sendRetainedMessagesToClient(cl *Client, sub packets.Subscription, messages []packets.Packet) {
+	now := time.Now().Unix()
 	for _, pkv := range messages {
+		if s.isRetainedExpired(pkv, now) {
+			continue
+		}
+		if pkv.Expiry == 0 {
+			if expiry := s.retainedExpiry(pkv); expiry > 0 {
+				pkv.Expiry = expiry
+			}
+		}
 		_, err := s.publishToClient(cl, sub, pkv)
 		if err != nil {
 			s.Log.Debug("failed to publish retained message", "error", err, "client", cl.ID, "listener", cl.Net.Listener, "packet", pkv)
@@ -1900,7 +1914,13 @@ func (s *Server) loadInflight(v []storage.Message) {
 // loadRetained restores retained messages from the datastore.
 func (s *Server) loadRetained(v []storage.Message) {
 	for _, msg := range v {
-		s.Topics.RetainMessage(msg.ToPacket())
+		pk := msg.ToPacket()
+		if pk.Expiry == 0 {
+			if expiry := s.retainedExpiry(pk); expiry > 0 {
+				pk.Expiry = expiry
+			}
+		}
+		s.Topics.RetainMessage(pk)
 	}
 }
 
@@ -1927,13 +1947,50 @@ func (s *Server) clearExpiredClients(dt int64) {
 	}
 }
 
-// clearExpiredRetainedMessage deletes retained messages from topics if they have expired.
+func (s *Server) retainedExpiry(pk packets.Packet) int64 {
+	if pk.Expiry > 0 {
+		return pk.Expiry
+	}
+	if pk.Created > 0 && pk.Properties.MessageExpiryInterval > 0 {
+		return pk.Created + int64(pk.Properties.MessageExpiryInterval)
+	}
+	return 0
+}
+
+func (s *Server) isRetainedExpired(pk packets.Packet, now int64) bool {
+	if expiry := s.retainedExpiry(pk); expiry > 0 && expiry <= now {
+		return true
+	}
+	if pk.Created > 0 && s.Options.Capabilities.MaximumMessageExpiryInterval > 0 &&
+		pk.Created+s.Options.Capabilities.MaximumMessageExpiryInterval < now {
+		return true
+	}
+	return false
+}
+
+// clearExpiredRetainedMessages deletes retained messages from topics if they have expired.
 func (s *Server) clearExpiredRetainedMessages(now int64) {
+	s.clearExpiredRetainedMessagesWithHook(now, nil)
+}
+
+func (s *Server) clearExpiredRetainedMessagesWithHook(now int64, beforeDelete func(topic string, pk packets.Packet)) {
+	var deletedAny bool
 	for filter, pk := range s.Topics.Retained.GetAll() {
-		if (pk.Expiry > 0 && pk.Expiry < now) || pk.Created+s.Options.Capabilities.MaximumMessageExpiryInterval < now {
-			s.Topics.Retained.Delete(filter)
+		if !s.isRetainedExpired(pk, now) {
+			continue
+		}
+		if beforeDelete != nil {
+			beforeDelete(filter, pk)
+		}
+		if s.Topics.DeleteRetainedIf(filter, func(cur packets.Packet) bool {
+			return s.isRetainedExpired(cur, now)
+		}) {
+			deletedAny = true
 			s.hooks.OnRetainedExpired(filter)
 		}
+	}
+	if deletedAny {
+		atomic.StoreInt64(&s.Info.Retained, int64(s.Topics.Retained.Len()))
 	}
 }
 

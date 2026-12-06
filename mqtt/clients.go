@@ -582,7 +582,12 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 	}
 
 	if pk.Expiry > 0 {
-		pk.Properties.MessageExpiryInterval = uint32(pk.Expiry - time.Now().Unix()) // [MQTT-3.3.2-6]
+		remaining := pk.Expiry - time.Now().Unix()
+		if remaining > 0 {
+			pk.Properties.MessageExpiryInterval = uint32(remaining) // [MQTT-3.3.2-6]
+		} else {
+			pk.Properties.MessageExpiryInterval = 0
+		}
 	}
 
 	pk.ProtocolVersion = cl.Properties.ProtocolVersion
