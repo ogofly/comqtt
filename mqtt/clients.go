@@ -727,6 +727,25 @@ func (cl *Client) writePacket(pk packets.Packet) (bool, bool, error) {
 		pk.Mods.AllowResponseInfo = true // [MQTT-3.1.2-28] we need to know which properties we can encode
 	}
 
+	// Assign outbound topic aliases only after expiry checks pass. Keep the
+	// full TopicName on the wire until a packet teaching the mapping is
+	// actually written, so dropped or failed packets never strand later
+	// alias-only publishes with an unmapped alias.
+	var confirmAliasTopic string
+	if pk.FixedHeader.Type == packets.Publish && pk.ProtocolVersion == 5 &&
+		cl.Properties.Props.TopicAliasMaximum > 0 && pk.TopicName != "" {
+		alias, established := cl.State.TopicAliases.Outbound.Assign(pk.TopicName)
+		if alias > 0 {
+			pk.Properties.TopicAlias = alias
+			pk.Properties.TopicAliasFlag = true
+			if established {
+				pk.TopicName = ""
+			} else {
+				confirmAliasTopic = pk.TopicName
+			}
+		}
+	}
+
 	pk = cl.ops.hooks.OnPacketEncode(cl, pk)
 
 	var err error
@@ -781,6 +800,10 @@ func (cl *Client) writePacket(pk packets.Packet) (bool, bool, error) {
 	}()
 	if err != nil {
 		return false, false, err
+	}
+
+	if confirmAliasTopic != "" {
+		cl.State.TopicAliases.Outbound.Confirm(confirmAliasTopic)
 	}
 
 	atomic.AddInt64(&cl.ops.info.BytesSent, n)

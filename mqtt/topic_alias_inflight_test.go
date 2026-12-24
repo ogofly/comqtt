@@ -74,21 +74,18 @@ func TestPublishToClientInflightKeepsFullTopicWhenTopicAliasUsed(t *testing.T) {
 // packet, so the alias must not be registered until the first live wire send.
 func TestPublishToClientQueuedTopicAliasNotRegistered(t *testing.T) {
 	s := newServer()
-	cl, r, w := newTestClient()
+	counter := new(writeCounter)
+	cl, r, w := newTestClientCounted(counter)
 	cl.Properties.ProtocolVersion = 5
 	cl.Properties.Props.TopicAliasMaximum = 5
 	cl.State.Inflight.ResetSendQuota(1)
 	cl.State.Inflight.DecreaseSendQuota()
 	s.Clients.Add(cl)
 
-	drainDone := make(chan struct{})
+	recv := make(chan []byte, 1)
 	go func() {
-		defer close(drainDone)
-		_, _ = io.Copy(io.Discard, r)
-	}()
-	defer func() {
-		_ = w.Close()
-		<-drainDone
+		buf, _ := io.ReadAll(r)
+		recv <- buf
 	}()
 
 	pkx := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1Mqtt5).Packet
@@ -107,6 +104,10 @@ func TestPublishToClientQueuedTopicAliasNotRegistered(t *testing.T) {
 	require.Equal(t, topic, stored.TopicName)
 	require.Zero(t, stored.Properties.TopicAlias)
 	require.False(t, stored.Properties.TopicAliasFlag)
+	cl.State.TopicAliases.Outbound.RLock()
+	_, aliased := cl.State.TopicAliases.Outbound.internal[topic]
+	cl.State.TopicAliases.Outbound.RUnlock()
+	require.False(t, aliased, "queued publish must not register an outbound alias")
 
 	// Free a quota slot and drain the queued canonical packet.
 	cl.State.Inflight.IncreaseSendQuota()
@@ -117,9 +118,17 @@ func TestPublishToClientQueuedTopicAliasNotRegistered(t *testing.T) {
 
 	out2, err := s.publishToClient(cl, sub, pkx)
 	require.NoError(t, err)
-	require.NotEmpty(t, out2.TopicName, "first live alias send must include the full topic")
-	require.Equal(t, uint16(1), out2.Properties.TopicAlias)
-	require.True(t, out2.Properties.TopicAliasFlag)
+	require.Equal(t, topic, out2.TopicName)
+	require.Zero(t, out2.Properties.TopicAlias)
+	require.True(t, waitForWrites(counter, 3))
+	_ = w.Close()
+
+	pubs := decodePublishPackets(t, <-recv)
+	require.Len(t, pubs, 2)
+	require.Equal(t, topic, pubs[0].TopicName, "first live alias send must include the full topic")
+	require.Equal(t, uint16(1), pubs[0].Properties.TopicAlias)
+	require.Empty(t, pubs[1].TopicName, "second publish may use the established alias only")
+	require.Equal(t, uint16(1), pubs[1].Properties.TopicAlias)
 }
 
 // TestPublishToClientHookReceivesCanonicalPacket ensures storage hooks receive
@@ -129,30 +138,38 @@ func TestPublishToClientHookReceivesCanonicalPacket(t *testing.T) {
 	hook := new(topicAliasCaptureHook)
 	require.NoError(t, s.AddHook(hook, nil))
 
-	cl, r, w := newTestClient()
+	counter := new(writeCounter)
+	cl, r, w := newTestClientCounted(counter)
 	cl.Properties.ProtocolVersion = 5
 	cl.Properties.Props.TopicAliasMaximum = 5
 	s.Clients.Add(cl)
 
-	drainDone := make(chan struct{})
+	var wire []byte
+	readDone := make(chan struct{})
 	go func() {
-		defer close(drainDone)
-		_, _ = io.Copy(io.Discard, r)
-	}()
-	defer func() {
-		_ = w.Close()
-		<-drainDone
+		defer close(readDone)
+		wire, _ = io.ReadAll(r)
 	}()
 
 	pkx := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1Mqtt5).Packet
 	topic := pkx.TopicName
 	out, err := s.publishToClient(cl, packets.Subscription{Filter: topic, Qos: 1}, pkx)
 	require.NoError(t, err)
+	require.True(t, waitForWrites(counter, 1))
+	_ = w.Close()
+	<-readDone
 
-	// The wire copy uses the alias optimization...
-	require.Equal(t, uint16(1), out.Properties.TopicAlias)
-	require.True(t, out.Properties.TopicAliasFlag)
-	// ...but the hook receives the canonical full-topic packet without alias.
+	// The returned canonical packet is not alias-compressed...
+	require.Equal(t, topic, out.TopicName)
+	require.Zero(t, out.Properties.TopicAlias)
+	require.False(t, out.Properties.TopicAliasFlag)
+	// ...while the wire copy uses the alias optimization.
+	pubs := decodePublishPackets(t, wire)
+	require.Len(t, pubs, 1)
+	require.Equal(t, topic, pubs[0].TopicName)
+	require.Equal(t, uint16(1), pubs[0].Properties.TopicAlias)
+	require.True(t, pubs[0].Properties.TopicAliasFlag)
+	// The hook receives the canonical full-topic packet without alias.
 	require.Equal(t, topic, hook.pk.TopicName)
 	require.Zero(t, hook.pk.Properties.TopicAlias)
 	require.False(t, hook.pk.Properties.TopicAliasFlag)

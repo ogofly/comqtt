@@ -65,7 +65,8 @@ func (a *InboundTopicAliases) Set(id uint16, topic string) string {
 
 // OutboundTopicAliases contains a map of topic aliases sent from the broker to the client.
 type OutboundTopicAliases struct {
-	internal map[string]uint16
+	internal    map[string]uint16
+	established map[string]bool
 	sync.RWMutex
 	cursor  uint32
 	maximum uint16
@@ -74,8 +75,9 @@ type OutboundTopicAliases struct {
 // NewOutboundTopicAliases returns a pointer to OutboundTopicAliases.
 func NewOutboundTopicAliases(topicAliasMaximum uint16) *OutboundTopicAliases {
 	return &OutboundTopicAliases{
-		maximum:  topicAliasMaximum,
-		internal: map[string]uint16{},
+		maximum:     topicAliasMaximum,
+		internal:    map[string]uint16{},
+		established: map[string]bool{},
 	}
 }
 
@@ -102,6 +104,49 @@ func (a *OutboundTopicAliases) Set(topic string) (uint16, bool) {
 	a.internal[topic] = uint16(i) + 1
 	atomic.StoreUint32(&a.cursor, i+1)
 	return uint16(i) + 1, false
+}
+
+// Assign allocates (or retrieves) an outbound alias for topic and reports
+// whether a packet teaching this topic->alias mapping has already been written
+// to the connection. Until Confirm(topic) is called after a successful wire
+// write, callers must keep sending the full TopicName alongside the alias.
+func (a *OutboundTopicAliases) Assign(topic string) (uint16, bool) {
+	a.Lock()
+	defer a.Unlock()
+
+	if a.maximum == 0 || topic == "" {
+		return 0, false
+	}
+
+	if i, ok := a.internal[topic]; ok {
+		return i, a.established[topic]
+	}
+
+	i := atomic.LoadUint32(&a.cursor)
+	if i+1 > uint32(a.maximum) {
+		return 0, false
+	}
+
+	alias := uint16(i) + 1
+	a.internal[topic] = alias
+	atomic.StoreUint32(&a.cursor, i+1)
+	return alias, false
+}
+
+// Confirm marks topic's outbound alias mapping as established on the wire so
+// later publishes may omit TopicName and send only the alias.
+func (a *OutboundTopicAliases) Confirm(topic string) {
+	if topic == "" {
+		return
+	}
+	a.Lock()
+	defer a.Unlock()
+	if _, ok := a.internal[topic]; ok {
+		if a.established == nil {
+			a.established = map[string]bool{}
+		}
+		a.established[topic] = true
+	}
 }
 
 // SharedSubscriptions contains a map of subscriptions to a shared filter,
