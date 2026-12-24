@@ -146,6 +146,7 @@ type Mods struct {
 	DisallowProblemInfo bool   // if problem info is disallowed
 	AllowResponseInfo   bool   // if response info is disallowed
 	Inbound             bool   // true when the packet belongs to a client->server qos ack flow
+	Immediate           bool   // queued waiting for send quota; preserves absolute Expiry
 }
 
 // ConnectParams contains packet values which are specifically related to connect packets.

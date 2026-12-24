@@ -230,6 +230,71 @@ func TestRetainedReplayDoesNotInventMessageExpiryInterval(t *testing.T) {
 	require.Zero(t, got.Properties.MessageExpiryInterval, "replay must not invent MessageExpiryInterval")
 }
 
+func TestQueuedPublishPreservesExpiryAndDropsWhenExpired(t *testing.T) {
+	s := newServer()
+	hook := new(oversizedDropHook)
+
+	counter := new(writeCounter)
+	cl, r, w := newTestClientCounted(counter)
+	cl.ID = "queued-expiry"
+	cl.Properties.ProtocolVersion = 5
+	cl.Properties.Props.ReceiveMaximum = 1
+	cl.State.Inflight.ResetSendQuota(1)
+	s.Clients.Add(cl)
+	require.NoError(t, cl.ops.hooks.Add(hook, nil))
+
+	recv := make(chan []byte, 1)
+	go func() {
+		buf, _ := io.ReadAll(r)
+		recv <- buf
+	}()
+
+	now := time.Now().Unix()
+	publish := func(topic, payload string, created, expiry int64) packets.Packet {
+		return packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+			TopicName:   topic,
+			Payload:     []byte(payload),
+			Created:     created,
+			Expiry:      expiry,
+			Properties:  packets.Properties{MessageExpiryInterval: uint32(expiry - created)},
+		}
+	}
+
+	pk1, err := s.publishToClient(cl, packets.Subscription{Filter: "q/one", Qos: 1}, publish("q/one", "one", now, now+60))
+	require.NoError(t, err)
+	require.True(t, waitForWrites(counter, 1))
+
+	pk2, err := s.publishToClient(cl, packets.Subscription{Filter: "q/exp", Qos: 1}, publish("q/exp", "expired", now-2, now))
+	require.NoError(t, err)
+	require.True(t, pk2.Mods.Immediate)
+	require.Equal(t, now, pk2.Expiry)
+	stored2, ok := cl.State.Inflight.Get(pk2.PacketID)
+	require.True(t, ok)
+	require.Equal(t, now, stored2.Expiry, "queued packet must keep absolute expiry")
+	require.True(t, stored2.Mods.Immediate)
+
+	pk3, err := s.publishToClient(cl, packets.Subscription{Filter: "q/fresh", Qos: 1}, publish("q/fresh", "fresh", now, now+60))
+	require.NoError(t, err)
+
+	require.NoError(t, s.processPacket(cl, packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Puback},
+		PacketID:    pk1.PacketID,
+	}))
+	require.True(t, waitForWrites(counter, 2))
+
+	require.Contains(t, hook.dropped(), pk2.PacketID)
+	_, ok = cl.State.Inflight.Get(pk2.PacketID)
+	require.False(t, ok)
+	stored3, ok := cl.State.Inflight.Get(pk3.PacketID)
+	require.True(t, ok)
+	require.False(t, stored3.Mods.Immediate)
+	require.Equal(t, int32(0), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+
+	_ = w.Close()
+	require.NotEmpty(t, <-recv)
+}
+
 func TestDeleteRetainedIfRechecksCurrentValue(t *testing.T) {
 	now := time.Now().Unix()
 	index := NewTopicsIndex()

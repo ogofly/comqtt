@@ -132,7 +132,7 @@ func (i *Inflight) GetAll(immediate bool) []packets.Packet {
 func (i *Inflight) getAllNoLock(immediate bool) []packets.Packet {
 	m := []packets.Packet{}
 	add := func(v packets.Packet) {
-		if !immediate || (immediate && v.Expiry < 0) {
+		if !immediate || v.Mods.Immediate || v.Expiry < 0 {
 			m = append(m, v)
 		}
 	}
@@ -210,8 +210,16 @@ func (i *Inflight) MarkPublishSent(id uint16) {
 		return
 	}
 	delete(i.unsent, id)
+	changed := false
 	if m.Expiry < 0 {
 		m.Expiry = 0
+		changed = true
+	}
+	if m.Mods.Immediate {
+		m.Mods.Immediate = false
+		changed = true
+	}
+	if changed {
 		i.internal[id] = m
 	}
 }
@@ -292,6 +300,20 @@ func (i *Inflight) DecreaseSendQuota() {
 	}
 }
 
+// TakeSendQuota atomically reduces the send quota by 1 when a slot is
+// available. It returns false when sendQuota is already zero.
+func (i *Inflight) TakeSendQuota() bool {
+	for {
+		q := atomic.LoadInt32(&i.sendQuota)
+		if q <= 0 {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&i.sendQuota, q, q-1) {
+			return true
+		}
+	}
+}
+
 // IncreaseSendQuota increases the send quota by 1.
 func (i *Inflight) IncreaseSendQuota() {
 	for {
@@ -315,7 +337,7 @@ func (i *Inflight) ResetSendQuota(n int32) {
 func (i *Inflight) ReleaseQuota(m packets.Packet) {
 	switch m.FixedHeader.Type {
 	case packets.Publish:
-		if m.Expiry >= 0 {
+		if !m.Mods.Immediate && m.Expiry >= 0 {
 			i.IncreaseSendQuota()
 		}
 	case packets.Pubrel:

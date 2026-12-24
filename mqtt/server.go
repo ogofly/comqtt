@@ -784,21 +784,27 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 		if next.FixedHeader.Type == packets.Publish {
 			next.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(next.PacketID)
 		}
+		if !cl.State.Inflight.TakeSendQuota() {
+			break
+		}
 		written, dropped, err := cl.writePacket(next)
 		if errors.Is(err, packets.ErrPacketTooLarge) {
-			// [MQTT-3.1.2-25] discard the oversized packet; its send quota
-			// has not been consumed yet in this drain path.
+			// [MQTT-3.1.2-25] discard the oversized packet and return the
+			// send slot taken for this drain attempt.
+			cl.State.Inflight.IncreaseSendQuota()
 			cl.discardOversizedPacket(next, false)
 			continue
 		}
 		if dropped {
+			cl.State.Inflight.IncreaseSendQuota()
 			cl.discardExpiredPublish(next, false)
 			continue
 		}
-		if err != nil {
-			return err
-		}
-		if !written {
+		if err != nil || !written {
+			cl.State.Inflight.IncreaseSendQuota()
+			if err != nil {
+				return err
+			}
 			break
 		}
 		if next.FixedHeader.Type == packets.Publish {
@@ -809,10 +815,9 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 		} else if ok := cl.State.Inflight.deletePacket(next); ok {
 			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
-		cl.State.Inflight.DecreaseSendQuota()
 		// Preserve the previous behaviour of sending at most one queued packet
 		// successfully per inbound packet; the loop only skips discarded
-		// oversized packets.
+		// oversized or expired packets.
 		break
 	}
 
@@ -1257,20 +1262,31 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		storeOut.Properties.TopicAlias = 0
 		storeOut.Properties.TopicAliasFlag = false
 
-		sentQuota := atomic.LoadInt32(&cl.State.Inflight.sendQuota)
+		maxSendQuota := atomic.LoadInt32(&cl.State.Inflight.maximumSendQuota)
+		if maxSendQuota > 0 && !cl.State.Inflight.TakeSendQuota() {
+			out.Mods.Immediate = true
+			storeOut.Mods.Immediate = true
+			if out.Properties.MessageExpiryInterval == 0 {
+				out.Expiry = -1
+				storeOut.Expiry = -1
+			}
+			if ok := cl.State.Inflight.Set(storeOut); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
+				cl.State.Inflight.MarkUnsent(storeOut.PacketID)
+				atomic.AddInt64(&s.Info.Inflight, 1)
+				s.hooks.OnQosPublish(cl, storeOut, storeOut.Created, 0)
+			}
+			return out, nil
+		}
 
 		if ok := cl.State.Inflight.Set(storeOut); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
 			cl.State.Inflight.MarkUnsent(storeOut.PacketID)
 			atomic.AddInt64(&s.Info.Inflight, 1)
 			s.hooks.OnQosPublish(cl, storeOut, storeOut.Created, 0)
-			cl.State.Inflight.DecreaseSendQuota()
-		}
-
-		if sentQuota == 0 && atomic.LoadInt32(&cl.State.Inflight.maximumSendQuota) > 0 {
-			out.Expiry = -1
-			storeOut.Expiry = -1
-			cl.State.Inflight.Set(storeOut)
-			return out, nil
+			if maxSendQuota == 0 {
+				cl.State.Inflight.DecreaseSendQuota()
+			}
+		} else if maxSendQuota > 0 {
+			cl.State.Inflight.IncreaseSendQuota()
 		}
 	}
 

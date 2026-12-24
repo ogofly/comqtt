@@ -363,7 +363,10 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 				atomic.LoadInt32(&cl.State.Inflight.sendQuota) <= 0 {
 				// No receive quota available: leave the packet queued so the
 				// normal drain path sends it once an acknowledgement frees a slot.
-				if tk.Expiry >= 0 {
+				if tk.Properties.MessageExpiryInterval > 0 {
+					tk.Mods.Immediate = true
+					cl.State.Inflight.Set(tk)
+				} else if tk.Expiry >= 0 {
 					tk.Expiry = -1
 					cl.State.Inflight.Set(tk)
 				}
