@@ -168,6 +168,11 @@ type Server struct {
 	Blacklist    []string             // blacklist of client id
 	blacklistMu  sync.RWMutex
 	establishMu  keyedMutex // serializes session establishment per client id
+	// retainMu serializes retained index updates with their storage hooks per
+	// topic. Lock order is retainMu -> Topics.root -> particle. Hooks
+	// OnRetainMessage and OnRetainedExpired must not synchronously re-enter
+	// Server.Publish(..., retain=true) for the same stripe.
+	retainMu keyedMutex
 }
 
 // keyedMutex is a fixed set of striped locks keyed by string. It serializes
@@ -1089,6 +1094,8 @@ func (s *Server) retainMessage(cl *Client, pk packets.Packet) {
 
 	out := pk.Copy(false)
 	s.setPacketExpiry(&out)
+	unlock := s.retainMu.lock(pk.TopicName)
+	defer unlock()
 	r := s.Topics.RetainMessage(out)
 	s.hooks.OnRetainMessage(cl, pk, r)
 	atomic.StoreInt64(&s.Info.Retained, int64(s.Topics.Retained.Len()))
@@ -2071,12 +2078,16 @@ func (s *Server) clearExpiredRetainedMessages(now int64) {
 		if !s.isRetainedExpired(pk, now) {
 			continue
 		}
-		if s.Topics.DeleteRetainedIf(filter, func(cur packets.Packet) bool {
-			return s.isRetainedExpired(cur, now)
-		}) {
-			deletedAny = true
-			s.hooks.OnRetainedExpired(filter)
-		}
+		unlock := s.retainMu.lock(filter)
+		func() {
+			defer unlock()
+			if s.Topics.DeleteRetainedIf(filter, func(cur packets.Packet) bool {
+				return s.isRetainedExpired(cur, now)
+			}) {
+				deletedAny = true
+				s.hooks.OnRetainedExpired(filter)
+			}
+		}()
 	}
 	if deletedAny {
 		atomic.StoreInt64(&s.Info.Retained, int64(s.Topics.Retained.Len()))
